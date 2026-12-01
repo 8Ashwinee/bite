@@ -221,11 +221,46 @@ def make_link(src: Path, target: Path) -> bool:
     return False
 
 
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "cmd", "powershell", "pwsh"}
+
+
+def _shell_before(words: list) -> bool:
+    """Whether the words just before a -c option are a shell and its own options (bash -e -o pipefail -c ...)."""
+    i = len(words) - 1
+    while i >= 0:
+        word = words[i]
+        if re.sub(r"(?i)\.exe$", "", word.replace("\\", "/").rsplit("/", 1)[-1]).lower() in _SHELLS:
+            return True
+        if word[:1] in "-+" or (i > 0 and words[i - 1] in ("-o", "+o", "-O", "+O")):
+            i -= 1 if word[:1] in "-+" else 2
+            continue
+        return False
+    return False
+
+
+def _command_words(cmd: str) -> list:
+    """The words of a command line. A quoted argument is one word, spaces and all, unless it is a script handed to a
+    shell (sh -c "...", bash -lc "...", cmd /c "..."): then its own words count too."""
+    words, plain_words = [], []
+    for quoted1, quoted2, plain in re.findall(r'"([^"]*)"|\'([^\']*)\'|([^\s"\'=;&|()<>]+)', cmd):
+        word = (plain or quoted1 or quoted2).strip()
+        if not word:
+            continue
+        script_flag = words and re.fullmatch(r"-[a-z]*c|/c|-command", words[-1].lower())
+        if not plain and script_flag and _shell_before(words[:-1]):
+            plain_words += _command_words(word)
+        words.append(word)
+    return words + plain_words
+
+
 def is_setup(rel: str, cfg) -> bool:
     import fnmatch
     name = rel.rsplit("/", 1)[-1]
-    return name in cfg.test_cmd or any(fnmatch.fnmatch(rel.lower(), g.lower()) or fnmatch.fnmatch(name.lower(), g.lower())
-                                       for g in cfg.test_setup)
+    # A file the test command names (its runner script), matched as a whole word: "decide.py" is not named by
+    # "tests/test_routing_decide.py", or the code that test checks would be skipped as setup.
+    named = {w.replace("\\", "/").rsplit("/", 1)[-1] for w in _command_words(cfg.test_cmd)}
+    return name in named or any(fnmatch.fnmatch(rel.lower(), g.lower()) or fnmatch.fnmatch(name.lower(), g.lower())
+                                for g in cfg.test_setup)
 
 
 def runs_language(cmd: str) -> tuple[str, set]:
