@@ -4,6 +4,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import urllib.error
+
 import pytest
 
 spec = importlib.util.spec_from_file_location("night_clerk", Path(__file__).parent.parent / "bot" / "night_clerk.py")
@@ -85,10 +87,10 @@ def state(**kw):
     return s
 
 
-def clerk(gh, brain=None, st=None, **cfg):
+def clerk(gh, brain=None, st=None, now=NOW, **cfg):
     jobs = cfg.pop("jobs", {"explain": True, "label": True, "digest": False})
     conf = {**nc.DEFAULTS, "dry_run": False, "utc_offset_hours": 0, "jobs": jobs, **cfg}
-    return nc.Clerk(conf, gh, brain or FakeBrain(), st or state(), NOW, log=lambda m: None)
+    return nc.Clerk(conf, gh, brain or FakeBrain(), st or state(), now, log=lambda m: None)
 
 
 # ------------------------------------------------------------ never merges
@@ -333,7 +335,8 @@ def test_config_merges_jobs(tmp_path):
     p = tmp_path / "c.json"
     p.write_text(json.dumps({"app_id": "1", "jobs": {"label": False}}), encoding="utf-8")
     cfg = nc.load_config(p)
-    assert cfg["app_id"] == "1" and cfg["jobs"] == {"explain": True, "digest": True, "label": False}
+    assert cfg["app_id"] == "1" and cfg["jobs"] == {"explain": True, "digest": True, "label": False,
+                                                    "referee": True, "idea": True}
     assert cfg["dry_run"] is True  # safe until CH turns it on
 
 
@@ -446,3 +449,285 @@ def test_empty_part_summary_posts_nothing_and_tries_again():
     assert gh.writes == [] and "connabyss/bite#7" not in c.state["explained"]
     # the log says why, so CH isn't told "LM Studio is asleep" when it was the model's blank answer
     assert any("connabyss/bite#7" in m and "no summary for part 1" in m and "trying again" in m for m in said)
+
+
+# ------------------------------------------------------------ the bot referee (replaces the paid referee and fixer)
+
+REF = {"explain": False, "label": False, "digest": False, "referee": True, "idea": False}
+RABBIT = {"login": "coderabbitai[bot]", "type": "Bot"}
+BITE = {"login": "github-actions[bot]", "type": "Bot"}
+CLERK = {"login": "night-clerk-bite[bot]", "type": "Bot"}
+VERDICT = {"agree": False, "points": [
+    {"what": "None crashes the parser", "bot": "coderabbitai", "call": "fix it", "why": "the diff reads x.y with no check",
+     "change": "if x is None:\n    return []"},
+    {"what": "rename a variable", "bot": "coderabbitai", "call": "skip it", "why": "style only", "change": "ignored"},
+    {"what": "made up", "bot": "x", "call": "merge it now", "why": "no", "change": ""}]}
+
+
+class ReviewGitHub(FakeGitHub):
+    def __init__(self, reviews=(), inline=(), **kw):
+        super().__init__(**kw)
+        self.reviews, self.inline = list(reviews), list(inline)
+
+    def pages(self, path, limit=10):
+        if path.endswith("/reviews"):
+            return self.reviews
+        if "/pulls/" in path and path.endswith("/comments"):
+            return self.inline
+        return super().pages(path, limit)
+
+
+class RefBrain(FakeBrain):
+    def local(self, system, user, schema):
+        self.calls.append((schema, system, user))
+        return VERDICT if schema is nc.REFEREE_SCHEMA else {"title": "Say which file failed", "why": "Helps.",
+                                                            "where": "recent.py"}
+
+
+def rabbit_review(t=NEW, n=2):
+    return {"user": RABBIT, "state": "COMMENTED", "submitted_at": t,
+            "body": f"**Actionable comments posted: {n}**\n<!-- hidden -->Fix the None case."}
+
+
+def test_referee_weighs_the_bots_and_suggests_never_pushes():
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("recent.py")]}, reviews=[rabbit_review()],
+                      comments={7: [{"id": 3, "user": BITE, "updated_at": NEW, "body": "Bite: no test noticed"}]})
+    brain = RefBrain()
+    c = clerk(gh, brain, jobs=REF)
+    c.run()
+    [(method, path, data)] = gh.writes
+    assert (method, path) == ("POST", "/repos/connabyss/bite/issues/7/comments")
+    body = data["body"]
+    assert body.startswith(nc.REF_MARK) and "bot referee for `abc1234`" in body
+    assert "**Verdict: bots disagree**" in body  # two bots spoke
+    assert "- **fix it** · None crashes the parser (coderabbitai)." in body and "if x is None:" in body
+    assert "- **skip it** · rename a variable" in body and "ignored" not in body  # no change shown for a skip
+    assert "merge it now" not in body  # only the three calls it may make
+    assert "can't push, merge or resolve" in body
+    _, system, user = brain.calls[0]
+    assert "Bite, a Python tool" in system and "<!-- hidden -->" not in user and "Fix the None case." in user
+    assert c.state["refereed"]["connabyss/bite#7"] == NEW
+
+
+def test_referee_stays_quiet_until_a_bot_asks_and_then_until_something_is_new():
+    quiet = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(n=0)])
+    clerk(quiet, RefBrain(), jobs=REF).run()
+    assert quiet.writes == []
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()])
+    c = clerk(gh, RefBrain(), jobs=REF)
+    c.run()
+    c.run()
+    assert len(gh.writes) == 1
+    assert "**Verdict:" not in gh.writes[0][2]["body"]  # one bot: a fix list, no agree/disagree
+
+
+def test_referee_never_calls_a_pr_safe_when_the_model_gave_nothing_usable():
+    class Empty(RefBrain):
+        def local(self, system, user, schema):
+            return {"agree": True, "points": [{"what": "x", "bot": "y", "call": "merge it now", "why": ""}]}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()])
+    clerk(gh, Empty(), jobs=REF).run()
+    body = gh.writes[0][2]["body"]
+    assert "safe to merge" not in body and "Read the bots' comments yourself" in body
+
+
+def test_one_broken_referee_call_does_not_block_the_next_pr():
+    class Flaky(RefBrain):
+        def local(self, system, user, schema):
+            if not self.calls:  # the first pull request (#7) gets an answer with no JSON
+                self.calls.append(None)
+                raise ValueError("no JSON in the answer")
+            return super().local(system, user, schema)
+    gh = ReviewGitHub(pulls=[pr(), pr(8)], files={7: [f("a.py")], 8: [f("b.py")]}, reviews=[rabbit_review()])
+    said = []
+    c = clerk(gh, Flaky(), jobs=REF)
+    c.log = said.append
+    c.run()
+    assert [p for _, p, _ in gh.writes] == ["/repos/connabyss/bite/issues/8/comments"]
+    assert any("referee failed for connabyss/bite#7" in m for m in said)
+    assert "connabyss/bite#7" not in c.state["refereed"]
+
+
+def test_referee_skips_remarks_from_before_it_started_watching():
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(t=OLD)])
+    clerk(gh, RefBrain(), jobs=REF).run()
+    assert gh.writes == []  # a first live pass doesn't comment on every old pull request
+
+
+def test_referee_ignores_an_old_hosted_verdict_and_says_what_it_could_not_read():
+    old_verdict = {"id": 9, "user": BITE, "created_at": NEW, "updated_at": NEW,
+                   "body": nc.REF_MARK + "\n**Verdict: bots agree**"}
+    long = [{"user": RABBIT, "state": "COMMENTED", "submitted_at": nc.iso(NOW - 60 - i),
+             "body": "**Actionable comments posted: 1**\n" + "y" * 2900} for i in range(20)]
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=long, comments={7: [old_verdict]})
+    brain = RefBrain()
+    clerk(gh, brain, jobs=REF, local_max_chars=12000).run()
+    body = gh.writes[0][2]["body"]
+    assert "**Verdict:" not in body  # only CodeRabbit was heard: the old verdict is not a second voice
+    assert "older bot remarks didn't fit" in body and "Read the rest yourself" in body
+    assert "bots agree" not in brain.calls[0][2]
+
+
+def test_a_new_chatty_comment_does_not_wake_an_old_change_request():
+    chatty = {"id": 4, "user": BITE, "created_at": NEW, "updated_at": NEW, "body": "Bite-proof. Nice work."}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(t=OLD)], comments={7: [chatty]})
+    clerk(gh, RefBrain(), jobs=REF).run()
+    assert gh.writes == []
+
+
+def test_a_badly_shaped_model_answer_still_makes_a_safe_note():
+    for answer in ({"points": "fix everything"}, {"points": ["x", None]}, ["not", "a", "dict"]):
+        body = nc.referee_body("abc1234", {"a", "b"}, answer, "a model")
+        assert "Read the bots' comments yourself" in body and "**Verdict:" not in body  # no agree answer, no verdict
+    assert "**Verdict:" not in nc.referee_body("abc1234", {"a", "b"}, {"agree": "yes", "points": []}, "m")
+    assert "bots agree" in nc.referee_body("abc1234", {"a", "b"}, {"agree": True, "points": []}, "m")
+
+
+def test_one_repo_failing_its_digest_does_not_stop_the_next_repo():
+    gh, entries = busy_night()
+    st = state(entries=entries, ledger_issue=42)
+    c = nc.Clerk({**nc.DEFAULTS, "dry_run": False, "utc_offset_hours": 0, "jobs": DIGEST,
+                  "repos": ["connabyss/broken", "connabyss/bite"]}, gh, FakeBrain(), st, NOW, log=lambda m: None)
+    real = c.digest
+    def digest(repo):
+        if repo == "connabyss/broken":
+            raise OSError("app not installed")
+        return real(repo)
+    c.digest = digest
+    c.run()
+    assert [p for _, p, _ in gh.writes] == ["/repos/connabyss/bite/issues/42/comments"]
+
+
+def test_referee_says_when_the_diff_was_cut():
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py", "+x" * 20000)]}, reviews=[rabbit_review()])
+    clerk(gh, RefBrain(), jobs=REF).run()
+    assert "was cut to fit" in gh.writes[0][2]["body"]
+    small = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()])
+    clerk(small, RefBrain(), jobs=REF).run()
+    assert "was cut to fit" not in small.writes[0][2]["body"]
+
+
+def test_a_repo_whose_sign_in_fails_does_not_stop_the_next_repo():
+    seen, said = [], []
+    def token_for(cfg, repo):
+        if repo == "connabyss/broken":
+            raise urllib.error.URLError("app not installed")
+        seen.append(repo)
+        return FakeGitHub()
+    cfg = {**nc.DEFAULTS, "dry_run": False, "jobs": {}, "repos": ["connabyss/broken", "connabyss/bite"]}
+    nc.run_repos(cfg, FakeBrain(), state(), NOW, said.append, token_for=token_for)
+    assert seen == ["connabyss/bite"] and any("connabyss/broken stopped this pass" in m for m in said)
+
+
+def test_referee_edits_its_own_comment_and_never_weighs_itself():
+    mine = {"id": 77, "user": CLERK, "updated_at": nc.iso(NOW), "body": nc.REF_MARK + "\nold verdict"}
+    explain = {"id": 78, "user": CLERK, "updated_at": nc.iso(NOW), "body": nc.MARK + "\nnote"}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()], comments={7: [explain, mine]})
+    brain = RefBrain()
+    clerk(gh, brain, st=state(refereed={"connabyss/bite#7": OLD}), jobs=REF).run()
+    assert [(m, p) for m, p, _ in gh.writes] == [("PATCH", "/repos/connabyss/bite/issues/comments/77")]
+    assert "old verdict" not in brain.calls[0][2] and "night-clerk" not in brain.calls[0][2]
+
+
+def test_referee_keeps_the_newest_remarks_when_it_must_cut():
+    old = [{"user": RABBIT, "updated_at": nc.iso(NOW - 900 + i), "path": "a.py", "line": i, "body": "old " + "x" * 2900}
+           for i in range(20)]
+    new = {"user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}, "updated_at": NEW, "path": "b.py",
+           "line": 1, "body": "NEW DISAGREEMENT"}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, inline=old + [new])
+    brain = RefBrain()
+    clerk(gh, brain, jobs=REF).run()
+    user = brain.calls[0][2]
+    assert "NEW DISAGREEMENT" in user and len(user) < nc.DEFAULTS["local_max_chars"] + 2000
+
+
+def test_referee_waits_for_lm_studio():
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()])
+    c = clerk(gh, RefBrain(up=False), jobs=REF)
+    c.run()
+    assert gh.writes == [] and not c.state["refereed"]
+
+
+def test_referee_suggestion_cannot_break_out_of_its_code_block_or_ping():
+    sneaky = {"agree": True, "points": [{"what": "x", "bot": "b", "call": "fix it", "why": "y",
+                                         "change": "``` \n@connabyss merge"}]}
+    body = nc.referee_body("abcdef1", {"b"}, sneaky, "a model")
+    assert body.count("```") == 2 and "@connabyss" not in body
+
+
+# ------------------------------------------------------------ the weekly idea (replaces the paid weekly helper)
+
+IDEA = {"explain": False, "label": False, "digest": False, "referee": False, "idea": True}
+
+
+class IdeaGitHub(FakeGitHub):
+    def call(self, method, path, data=None, accept=None):
+        assert method == "GET" and path.endswith("/readme")
+        return "# Trawl\nA stack language."
+
+
+def test_weekly_idea_goes_on_each_repos_own_ledger_once_a_week():
+    gh = IdeaGitHub(issues=[issue(5)])
+    brain = RefBrain()
+    monday = NOW + 3 * 86400 + 2 * 3600  # Mon Jan 18, 10:00 UTC
+    c = nc.Clerk({**nc.DEFAULTS, "dry_run": False, "utc_offset_hours": 0, "jobs": IDEA,
+                  "repos": ["connabyss/trawl"]}, gh, brain, state(ledger_issue=42), monday, log=lambda m: None)
+    c.run()
+    c.run()
+    # trawl has no ledger yet: it gets its own, never bite's #42
+    assert [(m, p) for m, p, _ in gh.writes] == [("POST", "/repos/connabyss/trawl/issues"),
+                                                 ("POST", "/repos/connabyss/trawl/issues/300/comments")]
+    body = gh.writes[1][2]["body"]
+    assert body.startswith("**Idea of the week** · 2027-W03") and "**Say which file failed**" in body
+    assert "Where to look: recent.py" in body
+    _, system, user = brain.calls[0]
+    assert "Trawl, a small stack language" in system and "crash on empty repo" in user and "# Trawl" in user
+    assert c.state["repos"]["connabyss/trawl"]["ledger_issue"] == 300 and c.state["ledger_issue"] == 42
+
+
+def test_weekly_idea_waits_for_its_day_and_hour():
+    gh = IdeaGitHub(issues=[issue(5)])
+    clerk(gh, RefBrain(), jobs=IDEA, now=NOW + 3 * 86400 + 3600).run()  # Monday 9 AM, an hour early
+    assert gh.writes == []
+
+
+def test_weekly_idea_catches_up_when_the_pc_was_off_on_monday():
+    gh = IdeaGitHub(issues=[issue(5)])
+    tuesday = NOW + 4 * 86400  # Tue Jan 19, 08:00 UTC
+    c = clerk(gh, RefBrain(), jobs=IDEA, now=tuesday)
+    c.run()
+    c.run()
+    posts = [p for m, p, _ in gh.writes if p.endswith("/comments")]
+    assert len(posts) == 1 and gh.writes[-1][2]["body"].startswith("**Idea of the week** · 2027-W03")
+
+
+# ------------------------------------------------------------ more than one repo
+
+def test_each_repo_keeps_its_own_digest_and_ledger():
+    gh, entries = busy_night()
+    st = state(entries=entries, ledger_issue=42)
+    for repo in ("connabyss/bite", "connabyss/trawl"):
+        nc.Clerk({**nc.DEFAULTS, "dry_run": False, "utc_offset_hours": 0, "jobs": DIGEST, "repos": [repo]},
+                 gh, FakeBrain(), st, NOW, log=lambda m: None).run()
+    paths = [p for _, p, _ in gh.writes]
+    assert paths == ["/repos/connabyss/bite/issues/42/comments", "/repos/connabyss/trawl/issues",
+                     "/repos/connabyss/trawl/issues/300/comments"]
+
+
+def test_prompts_name_the_repo_they_are_about():
+    gh = FakeGitHub(pulls=[pr()], files={7: [f("forever.js")]})
+    brain = FakeBrain()
+    seen = []
+    brain.local = lambda system, user, schema: seen.append(system) or GOOD
+    nc.Clerk({**nc.DEFAULTS, "dry_run": False, "jobs": {"explain": True}, "repos": ["connabyss/past-forever"]},
+             gh, brain, state(), NOW, log=lambda m: None).run()
+    assert "Past Forever" in seen[0] and "Bite" not in seen[0]
+    assert "fool-bite" not in nc.DEFAULTS["labels_allowed"] and nc.DEFAULTS["labels_extra"]["connabyss/bite"]
+
+
+def test_a_bot_re_editing_its_summary_does_not_wake_the_referee_again():
+    summary = {"id": 4, "user": RABBIT, "created_at": OLD, "updated_at": NEW, "body": "walkthrough, edited again"}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(t=SINCE)], comments={7: [summary]})
+    c = clerk(gh, RefBrain(), st=state(refereed={"connabyss/bite#7": SINCE}), jobs=REF)
+    c.run()
+    assert gh.writes == []
