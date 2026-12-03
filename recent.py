@@ -3452,6 +3452,12 @@ def main(argv=None):
         write_comment(root, [], error=str(e))
         return 1
     covers = extras(root, cfg)
+    if not opt("--since", "") and not only and repo.git(root, "rev-parse", "--verify", "-q", "HEAD") is None:
+        # A brand-new repository: say so before the test command and runner checks, which would exit 1 on it.
+        none = "this repository has no commits yet, so there's nothing to check."
+        print(f"Bite: {none} Commit your code and run Bite again.")
+        write_comment(root, [], none=none[0].upper() + none[1:])
+        return 0
     if not cfg.test_cmd:
         print(f"Bite: no test command found. {NO_TEST_COMMAND}")
         write_comment(root, [], error=f"Bite found no test command. {NO_TEST_COMMAND}")
