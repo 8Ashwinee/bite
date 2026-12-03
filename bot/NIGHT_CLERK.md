@@ -39,7 +39,7 @@ Welcoming newcomers stays with `welcome.yml`. Each repo gets its own ledger issu
    https://github.com/settings/apps/new?name=night-clerk-bite&description=Keeps%20the%20ledger%20after%20hours.%20A%20bot%20on%20CH%27s%20PC.&url=https://github.com/connabyss/bite/blob/main/bot/NIGHT_CLERK.md&public=false&webhook_active=false&issues=write&pull_requests=write&contents=read&metadata=read
 2. On the app's page: note the **App ID**, then **Generate a private key**. A .pem file downloads.
 3. **Install App**, pick **Only select repositories**, choose `connabyss/bite`, `connabyss/trawl` and `connabyss/past-forever`.
-4. Put `night_clerk.py`, the .pem (renamed `night-clerk.private-key.pem`) and `night_clerk.json` (copy of
+4. Put `night_clerk.py`, `starter_shelf.py`, the .pem (renamed `night-clerk.private-key.pem`) and `night_clerk.json` (copy of
    `night_clerk.example.json` with the App ID) in one folder, e.g. `Desktop\night-clerk`.
 5. Start LM Studio's server with the model (StartQwen.bat does it), then `python night_clerk.py`.
 6. After the first digest opens **The Night Ledger** issue, pin it once on GitHub.
@@ -52,3 +52,23 @@ App settings, private keys: generate a new one, delete the old one, replace the 
 write and Pull requests: write (GitHub needs that one for any comment on a pull request), so a leaked key can also
 edit or close existing issues and pull requests. The local write checks in night_clerk.py do not limit a stolen
 key, which can call GitHub directly. With Contents: read it still can't change code or merge.
+
+## The starter shelf (job `shelf`)
+
+Once a day (first pass at or after `shelf_hour`, PC time), for bite, trawl and past-forever: if a repo has fewer
+than 3 open, unassigned `good first issue`s, the local model suggests one new starter issue and
+[starter_shelf.py](starter_shelf.py) decides whether it may be opened. It is thrown away (and logged) unless:
+
+- every number in it is recomputed by a locked-down Python expression (plain arithmetic only, run in its own
+  process with a time limit), and for Past Forever the engine itself (`node cli.js`) prints the same digits;
+- the hook and bonus use no number that wasn't checked (small ones are fine), and no link, mention, code or path;
+- the example file doesn't exist yet and no issue, open or closed, already covers it;
+- for bite, the language is on the fixed list and its README translation doesn't exist yet.
+
+At most 2 new issues per repo per day, and `shelf_tries` model answers per repo per day. It keeps shallow copies of
+the repos in `shelf_repos/` next to this file (needs git, and Node for Past Forever). Turn it on with
+`"shelf": true` under `jobs`; stop it at once by creating a file named `SHELF_OFF` next to night_clerk.py.
+
+Stale claims are not Night Clerk's job: `.github/workflows/stale-claims.yml` in each repo nudges a claim after
+7 days with no pull request and frees it after 10, with fixed text and no AI. Set the repository variable
+`STARTER_SHELF_OFF` to `true` to stop it.
