@@ -241,7 +241,7 @@ def already_covered(repo, clone, idea, value):
             raise ValueError(f"{rel.as_posix()} already prints these numbers")
 
 
-def verify(repo, idea, clone, existing_titles, pf_runner=run_pf):
+def verify(repo, idea, clone, existing_titles, pf_runner=run_pf, teammate=False):
     """(title, body, labels) for an idea that checks out, or ValueError saying why not. clone is a fresh copy of
     the repo on disk; existing_titles are the titles of every issue, open or closed."""
     idea = {k: str(idea.get(k, "")).strip() for k in IDEA_SCHEMA["properties"]}
@@ -290,14 +290,20 @@ def verify(repo, idea, clone, existing_titles, pf_runner=run_pf):
         if not m or m.group(1) != str(v % 10**12).zfill(12):
             raise ValueError(f"engine and check disagree: {line!r} vs …{str(v % 10**12).zfill(12)}")
     check_prose(idea, numbers_in(out) | numbers_in(idea["program"]) | numbers_in(idea["python"]))
-    return title, pf_body(slug, idea, out), LABELS[PF]
+    return title, pf_body(slug, idea, out, teammate), LABELS[PF]
 
 
 # ---------------------------------------------------------------- the issue text
 
-def glance(lang, files, check, time, contributing):
+def glance(lang, files, check, time, contributing, stuck=""):
     return (f"> **At a glance:** {lang} · beginner · {time}\n> **Files:** {files}\n> **Check:** {check}\n"
-            f"> **New here?** [CONTRIBUTING.md]({contributing}) has a \"Your first PR in 10 minutes\" walk-through.\n\n")
+            f"> **New here?** [CONTRIBUTING.md]({contributing}) has a \"Your first PR in 10 minutes\" walk-through.\n"
+            + (f"> **Stuck?** {stuck}\n" if stuck else "") + "\n")
+
+
+# Past Forever's local model answers when invited (bot/pf_teammate.py), so starter issues say how to invite it,
+# but only while Night Clerk's teammate job is on (otherwise nobody would answer)
+PF_STUCK = "Comment `/pf` followed by your question, and the local Past Forever bot answers with a program it ran."
 
 
 FOOT = ("\n\nOne starter issue per person at a time, so everyone gets a turn. Comment here to claim it.\n\n"
@@ -323,11 +329,11 @@ def trawl_body(slug, idea, expected):
             f"Bonus puzzle for the comments: {idea['bonus']}" + FOOT)
 
 
-def pf_body(slug, idea, out):
+def pf_body(slug, idea, out, teammate=False):
     return (glance("Past Forever (tests in JavaScript, Node 18+, no install)", f"new `examples/{slug}.txt`, and one "
                    f"check in `tests/run.js` using the `ex('{slug}.txt')` helper",
                    f"`node cli.js examples/{slug}.txt`, then `node tests/run.js` (0 failures)", "about 15 minutes",
-                   "https://github.com/connabyss/past-forever/blob/main/CONTRIBUTING.md")
+                   "https://github.com/connabyss/past-forever/blob/main/CONTRIBUTING.md", PF_STUCK if teammate else None)
             + f"{idea['hook']}\n\n## What to do\n\n1. Add `examples/{slug}.txt` with this program and a one-line `#` "
             f"header that says what it shows:\n\n```\n{idea['program'].strip()}\n```\n\n"
             f"2. Add a check in [tests/run.js](https://github.com/connabyss/past-forever/blob/main/tests/run.js) with "
