@@ -226,12 +226,29 @@ def split_commands(s: str) -> list:
 ENV_PEEK = re.compile(r"environ|\{[^}\s]*(,|\.\.)[^}\s]*\}", re.I)  # /proc/self/environ, {k,x}ey.txt
 
 
+def runs_here(before: str) -> bool:
+    """True if the next word of a command whose text so far is `before` is a program the shell runs: the
+    first word, a word after ; | & ( or a line break, or after a word that runs the next one (do, xargs ...)."""
+    before = before.rstrip(" \t")  # spaces only: a line break before the word makes it a program too
+    return (not before or before[-1] in ";|&(\n"
+            or re.search(r"(^|[\s;|&(])(do|then|else|xargs|env|nice|nohup|command|exec|sudo|timeout(\s+\S+)?)$",
+                         before) is not None)
+
+
 def unquoted(cmd: str) -> str:
     """The command with the inside of each quoted word blanked, except words that are options
-    ("--output=x" stays visible, so quoting a flag hides nothing)."""
+    ("--output=x" stays visible, so quoting a flag hides nothing). Those keep their text without the
+    quotes, the way the shell reads them, and so does a quoted piece glued to the word before it:
+    find . -de"lete" and sort "-o" x are -delete and -o to the shell, so they are to DANGER too. A ; & | or
+    line break kept that way is plain text to the shell, so it becomes _ here: find . -name x";" -o -delete
+    is one find to the shell, and DANGER must not stop reading its options at that ;. A quoted word where the
+    shell runs a program ("find" . -delete) keeps its text too: it is the program, not a search word."""
     def keep(m):
         inner = m.group(0)[1:-1]
-        return m.group(0) if inner.lstrip().startswith("-") or "/proc" in inner else '""'
+        glued = m.start() > 0 and not m.string[m.start() - 1].isspace()
+        if glued or inner.lstrip().startswith("-") or "/proc" in inner or runs_here(m.string[:m.start()]):
+            return re.sub(r"[;&|\r\n]", "_", inner)
+        return '""'
     return re.sub(r"'[^']*'|\"[^\"]*\"", keep, cmd)
 
 
@@ -284,7 +301,10 @@ def path_ok(tok: str, here: Path, cfg: Config) -> bool:
             if globbed:
                 return False  # /pro[c]/... or /e*/passwd: a pattern aimed outside the project
             first = Path(target.anchor) / target.parts[1] if len(target.parts) > 1 else Path(target.anchor)
-            return not first.exists()  # "/api/" is a search word; "/etc/x" and "C:\Users" are places
+            try:
+                return not first.exists()  # "/api/" is a search word; "/etc/x" and "C:\Users" are places
+            except OSError:
+                return False  # a name too long (or too odd) for the OS to look up: refuse, don't crash the hook
         return False
     if not re.search(r"[/\\]", base) and base not in ("..", "."):
         return True  # a plain name in the current folder (or a search word)
