@@ -50,6 +50,12 @@ def test_the_fuzzer_oracles_catch_what_they_should(tmp_path):
     assert rerun_safe("go test ./...", 'go test -run "^(TestA|TestB)$" ./...', "--- FAIL: TestA\n--- FAIL: TestB")
 
 
+
+def test_an_id_with_trailing_space_is_refused(tmp_path):
+    out = "ERROR ::ERROR  - boomFAILED FAILED\\n"
+    assert recent.failed_ids(out) == ["::ERROR "]
+    assert recent.only_these("python -m pytest -q", out, tmp_path) == ""
+
 def test_an_id_with_spaces_is_read_whole_and_refused(tmp_path):
     """pytest prints test_x[1 2] with its space; the id used to be cut at the space into test_x[1."""
     out = "FAILED tests/t.py::test_x[1 2] - boom\nFAILED tests/t.py::test_ok\n"

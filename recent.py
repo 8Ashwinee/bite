@@ -1814,7 +1814,7 @@ SAFE_ID = rf"[{_ID_CHARS}]+(?:\[[{_ID_CHARS}\[\]]*\])?"
 
 def failed_ids(out: str) -> list:
     """The failed test ids in pytest's summary, each once, in order: the words after FAILED/ERROR up to " - "."""
-    return list(dict.fromkeys(m.split(" - ", 1)[0].rstrip() for m in FAILED_ID.findall(out)))
+    return list(dict.fromkeys(m.split(" - ", 1)[0] for m in FAILED_ID.findall(out)))
 GO_FAILED = re.compile(r"^\s*--- FAIL: ([A-Za-z_]\w*)", re.M)  # go test: --- FAIL: TestTotal (0.00s), subtests TestX/case
 CARGO_FAILED = re.compile(r"^test (\S+) \.\.\. FAILED$", re.M)  # cargo test: test tests::rounds ... FAILED
 DOTNET_FAILED = re.compile(r"^\s*Failed (\S+) \[", re.M)  # dotnet test: "  Failed Shop.Tests.Rounds [12 ms]"
