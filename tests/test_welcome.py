@@ -22,7 +22,9 @@ def test_it_never_runs_code_and_no_longer_needs_pull_request_target():
     lines = TRIGGERS.splitlines()
     top_level = {x.strip().rstrip(":") for x in lines if x.startswith("  ") and not x.startswith("   ")}
     # push (to main only) is a merge landing: the sweep runs main's own copy of this file, never a fork's
-    assert top_level == {"issues", "push", "schedule", "workflow_dispatch"}
+    assert top_level == {"issues", "push", "schedule", "workflow_dispatch", "workflow_run"}
+    # workflow_run: a pull request's codeql run starting wakes the sweep, so the hello lands before any review
+    assert "  workflow_run:\n    workflows: [codeql]" in TRIGGERS and "    types: [requested]\n  schedule:" in TRIGGERS
     assert "  push:\n    branches: [main]" in TRIGGERS
     assert "actions/checkout" not in FLOW and "uses:" not in FLOW
 
@@ -43,7 +45,7 @@ def test_the_owner_and_bots_are_never_welcomed_on_issues():
 def test_pull_request_checks_never_overlap_and_read_every_page():
     pr_job = FLOW.split("  pull-requests:\n", 1)[1]
     assert "group: welcome-pull-requests" in pr_job and "cancel-in-progress: false" in pr_job
-    assert pr_job.count("gh api --paginate") == 3  # the PR list, each PR's comments and a merged PR's files
+    assert pr_job.count("gh api --paginate") == 4  # the PR list, each PR's comments, a merged PR's files, reviews
 
 
 def test_an_owner_comment_after_the_merge_counts_as_the_thank_you():
@@ -61,6 +63,9 @@ case "$args" in
   *"issues/13/comments?per_page"*) echo "Hi @hal, thanks for your first pull request to Bite! 🎉" ;;
   *"issues/14/comments?per_page"*) echo "Merged! Thank you, @ivy 🙌" ;;
   *"issues/15/comments?per_page"*) echo '<!-- welcome:owner-thanked -->' ;;
+  *"issues/18/comments?per_page"*) echo '<!-- welcome:owner-thanked -->' ;;
+  *"pulls/19/reviews"*) echo 9001 ;;
+  *"/reviews"*) ;;
   *"comments?per_page"*) echo "" ;;
   *"author:gina is:pull-request created:<"*) echo 1 ;;
   *"pulls/6/files"*) printf 'examples/armstrong.trawl\nplayground/index.html\ntests/test_trawl.py\n' ;;
@@ -94,7 +99,10 @@ def test_hourly_check_greets_and_thanks_once_and_skips_the_owner(tmp_path):
              + "14\tivy\tUser\tclosed\t2026-12-02T01:00:00Z" + t  # thanked by the old workflow: nothing
              + "15\tjo\tUser\tclosed\t2026-12-02T01:00:00Z" + t  # the owner thanked them by hand: nothing
              # the merge count lookup failed: no wrong "first" thank-you, no marker, so the next run tries again
-             + "17\tlee\tUser\tclosed\t2026-12-02T01:00:00Z" + t)
+             + "17\tlee\tUser\tclosed\t2026-12-02T01:00:00Z" + t
+             # first PRs the owner already commented on (18) or reviewed (19): a late hello would read backwards
+             + "18\tmo\tUser\topen\t-" + t
+             + "19\tned\tUser\topen\t-" + t)
     env = dict(os.environ, PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}", REPO="connabyss/bite",
                OWNER_LOGIN="connabyss", EASY="E", GUIDE="G", DISCUSS="D", AUTO="auto", NAME="Bite",
                RELEASE_NOTE="Next release.", PLAYGROUND="^playground/",
@@ -112,3 +120,4 @@ def test_hourly_check_greets_and_thanks_once_and_skips_the_owner(tmp_path):
             "That's your first merged pull request here. Next release.") in posts[2]
     assert "It closes" not in posts[2]
     assert not any("issues/17/comments" in p for p in posts)
+    assert not any("issues/18/comments" in p or "issues/19/comments" in p for p in posts)
