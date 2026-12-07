@@ -100,6 +100,8 @@ DEFAULTS = {
     "idea_weekday": 0,
     "idea_hour": 10,
     "skip_authors": ["dependabot[bot]"],
+    # the plain-words note on outside contributors' pull requests too (off: it goes in the morning digest only)
+    "explain_outside": False,
 }
 
 
@@ -454,7 +456,83 @@ LEDGER_BODY = ("Night Clerk keeps the ledger here. Each morning it adds one entr
 
 REF_MARK = "<!-- bot-referee -->"
 REF_CALLS = ("fix it", "skip it", "maintainer decides")
+
+# One comment per pull request for every Night Clerk job (CH 12-07: "fire some bots"). Each job's note is a section
+# of the card, in this order: what the examples printed, the referee's calls, then the plain-words note.
+CARD = "<!-- night-clerk -->"
+CUT = "<!-- night-clerk:cut -->"
+MOVED = "<!-- night-clerk:moved -->\n<sub>Night Clerk moved this note into its one comment on this page.</sub>"
+CARD_ORDER = ("<!-- night-clerk:pf-teammate -->", "<!-- night-clerk:trawl-teammate -->", REF_MARK, MARK)
+
+
+def card_sections(body):
+    """{mark: section} read back from a card, or from an older one-job comment (its whole body is one section)."""
+    out = {}
+    for piece in str(body or "").replace(CARD, "").split(CUT):
+        piece = piece.strip()
+        if piece.endswith("---"):
+            piece = piece[:-3].rstrip()
+        for mark in CARD_ORDER:
+            if piece.startswith(mark):
+                out[mark] = piece
+    return out
+
+
+def defang(body, mark):
+    """A section's own text can't fake card structure: a marker inside it (an example's output, say) gets a
+    zero-width space, so it still reads the same but is never taken for a section or a cut."""
+    head, rest = (body[:len(mark)], body[len(mark):]) if body.startswith(mark) else ("", body)
+    return head + re.sub(r"<!--(?= ?(night-clerk|bot-referee))", "<!\u200b--", rest)
+
+
+CARD_LIMIT = 60000  # GitHub refuses a comment over 65,536 characters; all sections share one comment
+
+
+def card_body(sections):
+    keep = [sections[m] for m in CARD_ORDER if sections.get(m)]
+    keep += [v for m, v in sections.items() if m not in CARD_ORDER and v]  # a section from a job added later
+    # one job's long result must never crowd out another's refresh: cut the longest section until the card fits
+    note = "\n\n_(cut to fit Night Clerk's one comment)_"
+    floor = 200
+
+    def size():
+        return sum(len(k) for k in keep) + 40 * len(keep)
+    while size() > CARD_LIMIT:
+        cuttable = [j for j in range(len(keep)) if len(keep[j]) > floor + len(note) + 8]
+        if not cuttable:  # every section is already at its floor
+            break
+        i = max(cuttable, key=lambda j: len(keep[j]))
+        target = max(floor, len(keep[i]) - (size() - CARD_LIMIT) - len(note))
+        cut = keep[i][:target].rstrip()
+        opened = open_fence(cut)
+        if opened:  # never leave a code block open: the next section would render as code
+            cut = keep[i][:max(floor, target - len(opened) - 1)].rstrip()  # room for the closer, however long
+            opened = open_fence(cut)
+            cut += "\n" + opened if opened else ""
+        if len(cut + note) >= len(keep[i]):  # this pass can't shrink it (a huge fence): stop, never loop forever
+            break
+        keep[i] = cut + note
+    return CARD + "\n" + f"\n\n---\n{CUT}\n".join(keep)
+
 FENCE = "`" * 3
+FENCE_LINE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def open_fence(text):
+    """The fence that closes a code block text leaves open, or "" (Markdown: a block closes on a line of the same
+    character, at least as long as the opening run, with nothing after it; a backtick fence's info has no backtick)."""
+    opening = ""
+    for line in text.splitlines():
+        m = FENCE_LINE.match(line)
+        if not m:
+            continue
+        run, rest = m.groups()
+        if not opening:
+            if not (run[0] == "`" and "`" in rest):
+                opening = run
+        elif run[0] == opening[0] and len(run) >= len(opening) and not rest.strip():
+            opening = ""
+    return opening
 
 
 def is_bot(user):
@@ -569,6 +647,7 @@ class Clerk:
                     except (OSError, ValueError, KeyError, urllib.error.URLError) as e:
                         self.log(f"~ quick referee check failed for {repo}: {e}")
             return
+        self.retry_retirements()
         for repo in self.cfg["repos"]:
             for job in ("explain", "label", "referee", "idea", "shelf", "teammate", "trawl_teammate"):
                 if self.cfg["jobs"].get(job):
@@ -628,7 +707,9 @@ class Clerk:
         draft = self.state["drafts"].get(key)
         if draft and draft["sha"] == pr["head"]["sha"]:
             # written last pass but GitHub refused the post: send the same note, don't make the model write it again
-            self.post_or_edit(repo, pr["number"], draft["body"])
+            # (unless it's an outside pull request: those notes go to the ledger only, and the entry is already kept)
+            if not self.ledger_only(repo, pr):
+                self.post_or_edit(repo, pr["number"], draft["body"])
             del self.state["drafts"][key]
             return True
         files = self.gh.pages(f"/repos/{repo}/pulls/{pr['number']}/files", limit=30)
@@ -643,20 +724,105 @@ class Clerk:
             self.log(f"{repo}#{pr['number']}: the model's answer was missing a part; trying again next pass")
             return False
         self.rs(repo)["entries"][str(pr["number"])] = {"what": parts["what"], "learn": parts["learn"]}
+        if self.ledger_only(repo, pr):
+            # a contributor doesn't need their own pull request read back to them: the note goes in the
+            # morning digest on the ledger instead, one comment fewer on their pull request
+            self.log(f"{key}: outside pull request, so the note goes to the ledger only")
+            return True
         body = explain_body(pr["head"]["sha"], parts, who)
         self.state["drafts"][key] = {"sha": pr["head"]["sha"], "body": body}  # kept if the post fails
         self.post_or_edit(repo, pr["number"], body)
         del self.state["drafts"][key]
         return True
 
+    def ledger_only(self, repo, pr):
+        """An outside pull request's note goes to the ledger only, unless explain_outside is on, or a note is
+        already on the page (posted before this rule): that one keeps its promise and is refreshed on new commits."""
+        if not self.outside(repo, pr) or self.cfg.get("explain_outside"):
+            return False
+        comments = self.gh.pages(f"/repos/{repo}/issues/{pr['number']}/comments")
+        _, sections = self.card_of(comments, MARK)
+        legacy = any(c["user"]["login"] == self.cfg["bot_login"] and (c.get("body") or "").lstrip().startswith(MARK)
+                     for c in comments)  # a one-job note beside a card another job made
+        return not ((sections.get(MARK) or "").strip() or legacy)
+
+    def outside(self, repo, pr):
+        """A pull request from someone other than the repo's owner (an outside contributor)."""
+        return (pr.get("user") or {}).get("login", "").lower() != repo.split("/")[0].lower()
+
+    def card_of(self, comments, mark=MARK):
+        """(the comment Night Clerk writes into, its sections), or (None, {}). The card first; with no card yet,
+        an older one-job comment of this job, else any older one-job comment of ours, so a pull request never
+        gets a second Night Clerk comment."""
+        ours = [c for c in comments if c["user"]["login"] == self.cfg["bot_login"]]
+        found = [c for c in ours if CARD in (c.get("body") or "")] or \
+                [c for c in ours if (c.get("body") or "").lstrip().startswith(mark)] or \
+                [c for c in ours if any((c.get("body") or "").lstrip().startswith(m) for m in CARD_ORDER)]
+        return (found[0], card_sections(found[0].get("body"))) if found else (None, {})
+
     def post_or_edit(self, repo, number, body, mark=MARK, comments=None):
+        """Every Night Clerk job shares ONE comment per pull request or issue (the card): this puts body in as the
+        section for mark, keeps the other sections, and edits the card in place."""
         if comments is None:
             comments = self.gh.pages(f"/repos/{repo}/issues/{number}/comments")
-        mine = [c for c in comments if c["user"]["login"] == self.cfg["bot_login"] and mark in (c.get("body") or "")]
+        mine, sections = self.card_of(comments, mark)
+        card = card_body({**sections, mark: defang(body, mark)})
         if mine:
-            self.write(self.gh.patch, f"/repos/{repo}/issues/comments/{mine[0]['id']}", {"body": body})
+            self.write(self.gh.patch, f"/repos/{repo}/issues/comments/{mine['id']}", {"body": card})
         else:
-            self.write(self.gh.post, f"/repos/{repo}/issues/{number}/comments", {"body": body})
+            self.write(self.gh.post, f"/repos/{repo}/issues/{number}/comments", {"body": card})
+        self.retire_legacy(repo, comments, mark, mine, number)
+
+    def retire_legacy(self, repo, comments, mark, card=None, number=0):
+        """An older one-job comment for a section the card now holds is out of date: point it at the card.
+        Best effort: a failed edit is logged and tried again next pass, and never stops the card's own update."""
+        for c in comments:
+            if c is not card and c["user"]["login"] == self.cfg["bot_login"] \
+                    and (c.get("body") or "").lstrip().startswith(mark):
+                self.retire(repo, c["id"], [number, mark] if number else [])
+
+    def retire(self, repo, comment_id, where=()):
+        """Point one old comment at the card. A refusal is remembered and retried at the start of every full
+        pass (retry_retirements), so cleanup never waits for the job that wrote the card to run again."""
+        pending = self.state.setdefault("retire_pending", [])
+        entry = [repo, comment_id, *where]  # where: [issue number, section mark], to check the card before a retry
+        try:
+            self.write(self.gh.patch, f"/repos/{repo}/issues/comments/{comment_id}", {"body": MOVED})
+        except (OSError, ValueError) as e:
+            if getattr(e, "code", None) == 404:  # deleted by hand: nothing left to retire
+                if entry in pending:
+                    pending.remove(entry)
+                return
+            self.log(f"~ {repo}: couldn't retire old comment {comment_id} ({e}); trying again next pass")
+            if entry not in pending:
+                pending.append(entry)
+            return
+        if entry in pending:
+            pending.remove(entry)
+
+    def retry_retirements(self):
+        """Each repo's client has a token for that repo only: retry only its own entries (another repo's 404 here
+        would look like a deleted comment). And only while the card still holds the section the old comment had:
+        never point an old note at a card that no longer carries it."""
+        for entry in list(self.state.get("retire_pending", [])):
+            repo, comment_id = entry[0], entry[1]
+            if repo not in self.cfg["repos"]:
+                continue
+            if len(entry) >= 4:
+                number, mark = entry[2], entry[3]
+                try:
+                    comments = self.gh.pages(f"/repos/{repo}/issues/{number}/comments")
+                except (OSError, ValueError) as e:  # one entry's trouble never stops the pass's jobs
+                    if getattr(e, "code", None) == 404:  # the issue is gone: nothing left to retire
+                        self.state["retire_pending"].remove(entry)
+                    else:
+                        self.log(f"~ {repo}: couldn't look up comment {comment_id} for cleanup ({e}); next pass")
+                    continue
+                card, sections = self.card_of(comments, mark)
+                if not (card and CARD in (card.get("body") or "") and sections.get(mark)):
+                    self.state["retire_pending"].remove(entry)  # the job that owns it will write it afresh
+                    continue
+            self.retire(repo, comment_id, entry[2:])
 
     # labels
     def label_all(self, repo):
@@ -769,9 +935,19 @@ class Clerk:
         key, head = f"{repo}#{pr['number']}", pr["head"]["sha"]
         shas = self.state.setdefault("refereed_sha", {})
         talk = self.gh.pages(f"/repos/{repo}/issues/{pr['number']}/comments")
-        mine = [c for c in talk if c["user"]["login"] == self.cfg["bot_login"] and REF_MARK in (c.get("body") or "")]
+        # its section of the card, never other jobs' text; a card without one may sit beside an older one-job verdict
+        card, sections = self.card_of(talk, REF_MARK)
+        if sections.get(REF_MARK) and CARD in (card.get("body") or ""):
+            # the card holds the verdict: retire any older one still up (a retirement that failed last time)
+            self.retire_legacy(repo, talk, REF_MARK, card, pr["number"])
+            talk = [c for c in talk if not (c is not card and c["user"]["login"] == self.cfg["bot_login"]
+                                            and (c.get("body") or "").lstrip().startswith(REF_MARK))]
+        verdict = sections.get(REF_MARK) or next(
+            (c["body"] for c in talk if c["user"]["login"] == self.cfg["bot_login"]
+             and (c.get("body") or "").lstrip().startswith(REF_MARK)), None)
+        mine = [verdict] if verdict else []
         if mine:  # the public verdict says which commit it weighed: trust it over the state file, which can lag
-            m = REF_SHA.search(mine[0].get("body") or "")  # (a crash after the edit, or a verdict from before heads
+            m = REF_SHA.search(verdict)  # (a crash after the edit, or a verdict from before heads
             if m and not (shas.get(key) or "").startswith(m.group(1)):  # keep the full SHA when they agree  # were remembered)
                 shas[key] = m.group(1)
         said = self.remarks(repo, pr["number"], talk)
@@ -817,6 +993,10 @@ class Clerk:
         body = referee_body(head, heard, answer, who, unread=len(said) - len(parts), clipped=clipped)
         # a first comment only when there's something to do: a list of "skip it"s is nothing to act on
         found = any(p["call"] in ("fix it", "maintainer decides") for p in usable)
+        # one bot asking is already on the page in that bot's own words: repeating it is noise (trawl #107). The
+        # referee earns its place only when two or more bots asked for something and need weighing together.
+        askers = {who for _, who, _, asks in said if asks}
+        found = found and len(askers) >= 2
         if found or mine:  # nothing to act on and nothing said before: stay quiet, one bot comment fewer
             self.post_or_edit(repo, pr["number"], body, REF_MARK, talk)
             shas[key] = head

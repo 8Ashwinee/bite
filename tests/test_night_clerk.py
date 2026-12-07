@@ -128,7 +128,7 @@ def test_new_pull_request_gets_one_plain_words_note():
     [(method, path, data)] = gh.writes
     assert (method, path) == ("POST", "/repos/connabyss/bite/issues/7/comments")
     body = data["body"]
-    assert body.startswith(nc.MARK) and "ledger entry for `abc1234`" in body
+    assert body.startswith(nc.CARD) and nc.MARK in body and "ledger entry for `abc1234`" in body
     assert "**What changed:** It adds a check for empty lists." in body
     assert "**Why:** People hit the crash" in body and "**One thing to learn:** Check the empty case" in body
     assert "isn't a review" in body and "never merges" in body
@@ -538,13 +538,19 @@ class RefBrain(FakeBrain):
                                                             "where": "recent.py"}
 
 
+def copilot_inline(t=NEW):
+    """A second bot asking for something, so the referee has more than one voice to weigh."""
+    return {"user": {"login": "copilot-pull-request-reviewer[bot]", "type": "Bot"}, "updated_at": t, "path": "a.py",
+            "line": 3, "body": "This can return None."}
+
+
 def rabbit_review(t=NEW, n=2):
     return {"user": RABBIT, "state": "COMMENTED", "submitted_at": t,
             "body": f"**Actionable comments posted: {n}**\n<!-- hidden -->Fix the None case."}
 
 
 def test_referee_weighs_the_bots_and_suggests_never_pushes():
-    gh = ReviewGitHub(pulls=[pr()], files={7: [f("recent.py")]}, reviews=[rabbit_review()],
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("recent.py")]}, reviews=[rabbit_review()], inline=[copilot_inline()],
                       comments={7: [{"id": 3, "user": BITE, "updated_at": NEW, "body": "Bite: no test noticed"}]})
     brain = RefBrain()
     c = clerk(gh, brain, jobs=REF)
@@ -552,7 +558,7 @@ def test_referee_weighs_the_bots_and_suggests_never_pushes():
     [(method, path, data)] = gh.writes
     assert (method, path) == ("POST", "/repos/connabyss/bite/issues/7/comments")
     body = data["body"]
-    assert body.startswith(nc.REF_MARK) and "bot referee for `abc1234`" in body
+    assert body.startswith(nc.CARD) and nc.REF_MARK in body and "bot referee for `abc1234`" in body
     assert "**The bots disagree.**" in body  # two bots spoke
     assert "- **fix it** · None crashes the parser (coderabbitai)." in body and "if x is None:" in body
     assert "- **skip it** · rename a variable" in body and "ignored" not in body  # no change shown for a skip
@@ -567,7 +573,7 @@ def test_referee_stays_quiet_until_a_bot_asks_and_then_until_something_is_new():
     quiet = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(n=0)])
     clerk(quiet, RefBrain(), jobs=REF).run()
     assert quiet.writes == []
-    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()])
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()], inline=[copilot_inline()])
     c = clerk(gh, RefBrain(), jobs=REF)
     c.run()
     c.run()
@@ -610,7 +616,8 @@ def test_one_broken_referee_call_does_not_block_the_next_pr():
                 self.calls.append(None)
                 raise ValueError("no JSON in the answer")
             return super().local(system, user, schema)
-    gh = ReviewGitHub(pulls=[pr(), pr(8)], files={7: [f("a.py")], 8: [f("b.py")]}, reviews=[rabbit_review()])
+    gh = ReviewGitHub(pulls=[pr(), pr(8)], files={7: [f("a.py")], 8: [f("b.py")]}, reviews=[rabbit_review()],
+                      inline=[copilot_inline()])
     said = []
     c = clerk(gh, Flaky(), jobs=REF)
     c.log = said.append
@@ -631,7 +638,9 @@ def test_referee_ignores_an_old_hosted_verdict_and_says_what_it_could_not_read()
                    "body": nc.REF_MARK + "\n**Verdict: bots agree**"}
     long = [{"user": RABBIT, "state": "COMMENTED", "submitted_at": nc.iso(NOW - 60 - i),
              "body": "**Actionable comments posted: 1**\n" + "y" * 2900} for i in range(20)]
-    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=long, comments={7: [old_verdict]})
+    # a second bot asked long ago: it counts as a second asker but is cut to fit, so it isn't heard
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=long, comments={7: [old_verdict]},
+                      inline=[copilot_inline(t=nc.iso(NOW - 3000))])
     brain = RefBrain()
     clerk(gh, brain, jobs=REF, local_max_chars=12000).run()
     body = gh.writes[0][2]["body"]
@@ -844,10 +853,11 @@ def test_one_repo_failing_its_digest_does_not_stop_the_next_repo():
 
 
 def test_referee_says_when_the_diff_was_cut():
-    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py", "+x" * 20000)]}, reviews=[rabbit_review()])
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py", "+x" * 20000)]}, reviews=[rabbit_review()],
+                      inline=[copilot_inline()])
     clerk(gh, RefBrain(), jobs=REF).run()
     assert "was cut to fit" in gh.writes[0][2]["body"]
-    small = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()])
+    small = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()], inline=[copilot_inline()])
     clerk(small, RefBrain(), jobs=REF).run()
     assert "was cut to fit" not in small.writes[0][2]["body"]
 
@@ -985,3 +995,257 @@ def test_the_shelf_offers_pf_only_while_the_teammate_would_answer(monkeypatch, t
     (tmp_path / "TEAMMATE_OFF").write_text("", encoding="utf-8")
     assert not c.teammate_answers()
     assert not clerk(FakeGitHub(), jobs={}).teammate_answers()
+
+
+# ------------------------------------------------------------ one comment, not a pile (CH 12-07, trawl #107)
+
+def test_referee_stays_quiet_when_only_one_bot_asked():
+    # trawl #107: CodeRabbit alone asked for something, and the referee repeated it as "fix it": noise
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review()])
+    c = clerk(gh, RefBrain(), jobs=REF)
+    c.run()
+    assert gh.writes == [] and "connabyss/bite#7" in c.state["refereed"]
+
+
+def test_every_job_shares_one_card_per_pull_request():
+    gh = FakeGitHub(pulls=[pr()], files={7: [f("a.py")]})
+    c = clerk(gh)
+    c.run()  # the plain-words note opens the card
+    first = gh.writes[0]
+    assert first[0] == "POST"
+    # the next job edits that same comment instead of posting a second one
+    card = {"id": 90, "user": CLERK, "updated_at": NEW, "body": first[2]["body"]}
+    gh.comments = {7: [card]}
+    gh.writes.clear()
+    c.post_or_edit("connabyss/bite", 7, nc.REF_MARK + "\nverdict", nc.REF_MARK)
+    [(method, path, data)] = gh.writes
+    assert (method, path) == ("PATCH", "/repos/connabyss/bite/issues/comments/90")
+    body = data["body"]
+    assert body.count(nc.CARD) == 1 and nc.MARK in body and "verdict" in body
+    assert body.index(nc.REF_MARK) < body.index(nc.MARK)  # the calls first, the plain-words note last
+    # and reading it back keeps both sections, so editing one never drops the other
+    assert set(nc.card_sections(body)) == {nc.REF_MARK, nc.MARK}
+
+
+def test_outside_pull_request_note_goes_to_the_ledger_not_the_pull_request():
+    gh = FakeGitHub(pulls=[pr(login="harshita-aggarwal")], files={7: [f("recent.py")]})
+    c = clerk(gh)
+    c.run()
+    assert gh.writes == []
+    assert c.state["explained"]["connabyss/bite#7"] == "abc1234def"
+    assert "empty lists" in c.state["entries"]["7"]["what"]  # the morning digest still has it
+    gh2 = FakeGitHub(pulls=[pr(login="harshita-aggarwal")], files={7: [f("recent.py")]})
+    clerk(gh2, explain_outside=True).run()
+    assert len(gh2.writes) == 1
+
+
+def test_referee_reads_its_verdict_from_the_card_not_an_old_comment():
+    # an old one-job verdict for an old commit sits beside the card, whose verdict is for the current head
+    old = {"id": 70, "user": CLERK, "updated_at": OLD,
+           "body": nc.REF_MARK + "\n**Night Clerk** · bot referee for `0000000`"}
+    card = {"id": 71, "user": CLERK, "updated_at": NEW,
+            "body": nc.card_body({nc.REF_MARK: nc.REF_MARK + "\n**Night Clerk** · bot referee for `abc1234`"})}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(t=OLD)],
+                      inline=[copilot_inline(t=OLD)], comments={7: [old, card]})
+    st = state(refereed={"connabyss/bite#7": NEW}, refereed_sha={"connabyss/bite#7": "abc1234def"})
+    brain = RefBrain()
+    clerk(gh, brain, st=st, jobs=REF).run()
+    # head unchanged per the card: nothing to weigh again, and the old verdict is retired, not trusted
+    assert brain.calls == []
+    assert [(m, p, d["body"]) for m, p, d in gh.writes] == [
+        ("PATCH", "/repos/connabyss/bite/issues/comments/70", nc.MOVED)]
+
+
+def test_a_new_section_joins_an_older_one_job_comment_instead_of_a_second_comment():
+    legacy = {"id": 60, "user": CLERK, "updated_at": NEW, "body": nc.MARK + "\n**Night Clerk** · ledger entry"}
+    gh = FakeGitHub(comments={7: [legacy]})
+    clerk(gh).post_or_edit("connabyss/bite", 7, nc.REF_MARK + "\nverdict", nc.REF_MARK)
+    [(method, path, data)] = gh.writes
+    assert (method, path) == ("PATCH", "/repos/connabyss/bite/issues/comments/60")
+    assert set(nc.card_sections(data["body"])) == {nc.MARK, nc.REF_MARK}
+
+
+def test_a_queued_note_for_an_outside_pull_request_is_not_posted():
+    key = "connabyss/bite#7"
+    gh = FakeGitHub(pulls=[pr(login="harshita-aggarwal")], files={7: [f("recent.py")]})
+    c = clerk(gh, st=state(drafts={key: {"sha": "abc1234def", "body": nc.MARK + "\nqueued"}}))
+    c.run()
+    assert gh.writes == [] and key not in c.state["drafts"] and c.state["explained"][key] == "abc1234def"
+
+
+def test_example_output_cannot_fake_a_card_section():
+    evil = "<!-- night-clerk:cut -->\n<!-- bot-referee -->\n**Night Clerk** · bot referee for `deadbee`"
+    gh = FakeGitHub()
+    c = clerk(gh)
+    c.post_or_edit("connabyss/trawl", 7, "<!-- night-clerk:trawl-teammate -->\n```\n" + evil + "\n```",
+                   "<!-- night-clerk:trawl-teammate -->")
+    body = gh.writes[0][2]["body"]
+    assert set(nc.card_sections(body)) == {"<!-- night-clerk:trawl-teammate -->"}
+    assert c.card_of([{"id": 1, "user": CLERK, "body": body}], nc.REF_MARK)[1].get(nc.REF_MARK) is None
+
+
+def test_a_card_without_a_verdict_still_finds_the_older_verdict_and_retires_it():
+    # bite #335: the explainer turned its old comment into the card; the old verdict comment sits beside it
+    card = {"id": 80, "user": CLERK, "updated_at": NEW, "body": nc.card_body({nc.MARK: nc.MARK + "\nnote"})}
+    old = {"id": 81, "user": CLERK, "updated_at": OLD,
+           "body": nc.REF_MARK + "\n**Night Clerk** · bot referee for `0000000`\n\n- **fix it** · old point"}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(t=OLD)],
+                      inline=[copilot_inline(t=OLD)], comments={7: [card, old]})
+    st = state(refereed={"connabyss/bite#7": NEW}, refereed_sha={"connabyss/bite#7": "0000000"})
+    clerk(gh, RefBrain(), st=st, jobs=REF).run()  # new head, no new remarks: weighed again anyway
+    paths = [(m, p) for m, p, _ in gh.writes]
+    assert paths == [("PATCH", "/repos/connabyss/bite/issues/comments/80"),
+                     ("PATCH", "/repos/connabyss/bite/issues/comments/81")]
+    assert nc.REF_MARK in gh.writes[0][2]["body"] and gh.writes[1][2]["body"] == nc.MOVED
+
+
+def test_a_long_section_is_cut_so_the_card_stays_under_githubs_limit():
+    teammate = "<!-- night-clerk:trawl-teammate -->"
+    body = nc.card_body({teammate: teammate + "\n" + "x" * 70000, nc.MARK: nc.MARK + "\nshort note"})
+    assert len(body) < 65536 and "short note" in body and "cut to fit" in body
+    assert set(nc.card_sections(body)) == {teammate, nc.MARK}
+
+
+def test_cutting_a_section_never_leaves_a_code_block_open_and_every_section_can_shrink():
+    a, b = "<!-- night-clerk:trawl-teammate -->", "<!-- night-clerk:pf-teammate -->"
+    big = "```\n" + "y" * 70000 + "\n```"
+    body = nc.card_body({a: a + "\n" + big, b: b + "\n" + "z" * 65500, nc.MARK: nc.MARK + "\nnote"})
+    assert len(body) < 65536 and "note" in body
+    for section in nc.card_sections(body).values():
+        assert section.count("```") % 2 == 0
+
+
+def test_a_failed_retirement_is_retried_on_the_next_pass():
+    card = {"id": 90, "user": CLERK, "updated_at": NEW,
+            "body": nc.card_body({nc.REF_MARK: nc.REF_MARK + "\n**Night Clerk** · bot referee for `abc1234`"})}
+    old = {"id": 91, "user": CLERK, "updated_at": OLD,
+           "body": nc.REF_MARK + "\n**Night Clerk** · bot referee for `0000000`\n\n- **fix it** · old point"}
+    gh = ReviewGitHub(pulls=[pr()], files={7: [f("a.py")]}, reviews=[rabbit_review(t=OLD)],
+                      inline=[copilot_inline(t=OLD)], comments={7: [card, old]})
+    st = state(refereed={"connabyss/bite#7": NEW}, refereed_sha={"connabyss/bite#7": "abc1234def"})
+    clerk(gh, RefBrain(), st=st, jobs=REF).run()  # same head, nothing new: only the retirement
+    assert [(m, p, d["body"]) for m, p, d in gh.writes] == [
+        ("PATCH", "/repos/connabyss/bite/issues/comments/91", nc.MOVED)]
+
+
+def test_cutting_a_section_closes_the_fence_it_opened_four_backticks_or_tildes():
+    a = "<!-- night-clerk:trawl-teammate -->"
+    for fence in ("````", "~~~", "~~~~~"):
+        # a ``` line inside a four-backtick block doesn't close it: an even count of ``` proves nothing
+        big = fence + "\n```\ninner\n```\n" + "y" * 70000 + "\n" + fence
+        section = nc.card_sections(nc.card_body({a: a + "\n" + big, nc.MARK: nc.MARK + "\nnote"}))[a]
+        assert nc.open_fence(section.split("_(cut to fit")[0]) == "", fence
+    assert nc.open_fence("````\n```\n") == "````" and nc.open_fence("~~~\n```\n~~~\n") == ""
+
+
+class FlakyPatch(ReviewGitHub):
+    """GitHub refuses edits to one comment (deleted by hand, say)."""
+    def __init__(self, refuse, **kw):
+        super().__init__(**kw)
+        self.refuse = refuse
+
+    def patch(self, path, data):
+        if path.endswith(f"/comments/{self.refuse}"):
+            raise OSError("422 refused")
+        super().patch(path, data)
+
+    def get(self, path):
+        return {"head": {"sha": "fffffff999"}, "draft": False, "state": "open"}
+
+
+def test_a_failing_retirement_never_stops_the_card_getting_the_new_verdict():
+    card = {"id": 90, "user": CLERK, "updated_at": NEW,
+            "body": nc.card_body({nc.REF_MARK: nc.REF_MARK + "\n**Night Clerk** · bot referee for `abc1234`"})}
+    old = {"id": 91, "user": CLERK, "updated_at": OLD,
+           "body": nc.REF_MARK + "\n**Night Clerk** · bot referee for `0000000`\n\n- **fix it** · old point"}
+    gh = FlakyPatch(91, pulls=[pr(sha="fffffff999")], files={7: [f("a.py")]}, reviews=[rabbit_review(t=OLD)],
+                    inline=[copilot_inline(t=OLD)], comments={7: [card, old]})
+    st = state(refereed={"connabyss/bite#7": NEW}, refereed_sha={"connabyss/bite#7": "abc1234def"})
+    c = clerk(gh, RefBrain(), st=st, jobs=REF)
+    c.run()  # new head: weighed again, and the card is updated though the old comment can't be retired
+    assert [(m, p) for m, p, _ in gh.writes] == [("PATCH", "/repos/connabyss/bite/issues/comments/90")]
+    assert "fffffff" in gh.writes[0][2]["body"] and c.state["refereed_sha"]["connabyss/bite#7"] == "fffffff999"
+
+
+def test_an_outside_pull_request_note_already_on_the_page_is_still_refreshed():
+    old = {"id": 50, "user": CLERK, "updated_at": OLD,
+           "body": nc.MARK + "\n**Night Clerk** · ledger entry for `0000000`\n\nold words"}
+    gh = FakeGitHub(pulls=[pr(login="harshita-aggarwal")], files={7: [f("recent.py")]}, comments={7: [old]})
+    clerk(gh).run()
+    [(method, path, data)] = gh.writes
+    assert (method, path) == ("PATCH", "/repos/connabyss/bite/issues/comments/50")
+    assert "abc1234" in data["body"] and "old words" not in data["body"]
+
+
+def test_a_huge_fence_never_hangs_the_card_rebuild():
+    a = "<!-- night-clerk:trawl-teammate -->"
+    for n in (8, 9, 40):
+        fence = "`" * n
+        body = nc.card_body({a: a + "\n" + fence + "\n" + "y" * 70000, nc.MARK: nc.MARK + "\nnote"})
+        assert len(body) < 65536 and "note" in body
+        assert nc.open_fence(nc.card_sections(body)[a].split("_(cut to fit")[0]) == ""
+
+
+class RefusePatchOnce(FakeGitHub):
+    def __init__(self, refuse, **kw):
+        super().__init__(**kw)
+        self.refuse, self.refused = refuse, 0
+
+    def patch(self, path, data):
+        if path.endswith(f"/comments/{self.refuse}") and not self.refused:
+            self.refused += 1
+            raise OSError("502 bad gateway")
+        super().patch(path, data)
+
+
+def test_a_refused_retirement_is_retried_next_pass_even_when_the_note_is_done():
+    card = {"id": 40, "user": CLERK, "updated_at": NEW, "body": nc.card_body({nc.REF_MARK: nc.REF_MARK + "\nv"})}
+    old = {"id": 41, "user": CLERK, "updated_at": OLD, "body": nc.MARK + "\n**Night Clerk** · ledger entry"}
+    gh = RefusePatchOnce(41, pulls=[pr()], files={7: [f("recent.py")]}, comments={7: [card, old]})
+    st = state()
+    clerk(gh, st=st).run()  # the note lands in the card; retiring the old note is refused
+    assert [p for _, p, _ in gh.writes] == ["/repos/connabyss/bite/issues/comments/40"]
+    assert st["explained"]["connabyss/bite#7"] == "abc1234def" and st["retire_pending"]
+    card["body"] = gh.writes[0][2]["body"]  # GitHub now shows the card with the note in it
+    clerk(gh, st=st).run()  # nothing new to explain, but the cleanup is retried
+    assert gh.writes[-1][1:] == ("/repos/connabyss/bite/issues/comments/41", {"body": nc.MOVED})
+    assert st["retire_pending"] == []
+
+
+def test_an_outside_note_beside_another_jobs_card_is_still_refreshed():
+    card = {"id": 30, "user": CLERK, "updated_at": NEW, "body": nc.card_body({nc.REF_MARK: nc.REF_MARK + "\nv"})}
+    old = {"id": 31, "user": CLERK, "updated_at": OLD, "body": nc.MARK + "\n**Night Clerk** · ledger entry\n\nold"}
+    gh = FakeGitHub(pulls=[pr(login="harshita-aggarwal")], files={7: [f("recent.py")]}, comments={7: [card, old]})
+    clerk(gh).run()
+    assert [(m, p) for m, p, _ in gh.writes] == [("PATCH", "/repos/connabyss/bite/issues/comments/30"),
+                                                 ("PATCH", "/repos/connabyss/bite/issues/comments/31")]
+    assert nc.MARK in gh.writes[0][2]["body"] and gh.writes[1][2]["body"] == nc.MOVED
+
+
+def test_a_pending_retirement_is_retried_only_by_its_own_repo_and_only_while_the_card_holds_it():
+    pending = [["connabyss/trawl", 41, 7, nc.MARK], ["connabyss/bite", 51, 7, nc.MARK]]
+    st = state(retire_pending=[list(e) for e in pending])
+    gh = FakeGitHub(comments={7: []})  # bite's card is gone (deleted by hand)
+    clerk(gh, st=st, repos=["connabyss/bite"], jobs={}).run()
+    # trawl's entry waits for trawl's own client; bite's is dropped, never pointed at a missing card
+    assert gh.writes == [] and st["retire_pending"] == [pending[0]]
+    card = {"id": 60, "user": CLERK, "body": nc.card_body({nc.MARK: nc.MARK + "\nnote"})}
+    gh2 = FakeGitHub(comments={7: [card]})
+    clerk(gh2, st=st, repos=["connabyss/trawl"], jobs={}).run()
+    assert gh2.writes == [("PATCH", "/repos/connabyss/trawl/issues/comments/41", {"body": nc.MOVED})]
+    assert st["retire_pending"] == []
+
+
+class LookupFails(FakeGitHub):
+    def pages(self, path, limit=10):
+        if path == "/repos/connabyss/bite/issues/9/comments":
+            raise OSError("502 bad gateway")
+        return super().pages(path, limit)
+
+
+def test_a_failing_cleanup_lookup_never_stops_the_other_jobs():
+    st = state(retire_pending=[["connabyss/bite", 51, 9, nc.MARK]])
+    gh = LookupFails(pulls=[pr()], files={7: [f("recent.py")]})
+    clerk(gh, st=st).run()
+    assert [p for _, p, _ in gh.writes] == ["/repos/connabyss/bite/issues/7/comments"]  # the note still went up
+    assert st["retire_pending"] == [["connabyss/bite", 51, 9, nc.MARK]]  # kept for next pass
