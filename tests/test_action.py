@@ -20,9 +20,9 @@ def action_script():
     return "\n".join(ln[8:] for ln in lines[start:end])
 
 
-def run_check(tmp_path, heading, report=False, wrote=False):
+def run_check(tmp_path, heading, report=False, wrote=False, comment=False, existing="", lookup_fails=False, extra=""):
     repo = tmp_path / "repo"
-    repo.mkdir()
+    repo.mkdir(parents=True)
     git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True).stdout.strip()  # noqa: E731
     git("init", "-q")
     git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
@@ -33,13 +33,19 @@ def run_check(tmp_path, heading, report=False, wrote=False):
     (fake / "bite.py").write_text(
         "import pathlib\n"
         "p = pathlib.Path('bite_proof'); p.mkdir(exist_ok=True)\n"
-        f"(p / 'COMMENT.md').write_text('<!-- bite-check -->\\n### {heading}\\n', encoding='utf-8')\n"
+        f"(p / 'COMMENT.md').write_text('<!-- bite-check -->\\n### {heading}\\n\\n{extra}\\n', encoding='utf-8')\n"
         + ("(p / 'FREE_REPORT.md').write_text('gap', encoding='utf-8')\n" if report else "")
         + ("(p / 'missing_tests').mkdir(); (p / 'missing_tests' / 'test_bite_claim.py').write_text('x')\n" if wrote else ""))
     (fake / "bite").write_text(f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "{(fake / "bite.py").as_posix()}"\n')
     (fake / "bite").chmod(0o755)
+    # a stand-in gh: lists `existing` as the bite-check comment's id and logs every call
+    calls = tmp_path / "gh_calls.txt"
+    answer = "exit 1" if lookup_fails else f'echo "{existing}"'
+    (fake / "gh").write_text(f'#!/bin/sh\necho "$*" >> "{calls.as_posix()}"\n'
+                             f'case "$*" in *--jq*) {answer};; esac\n')
+    (fake / "gh").chmod(0o755)
     env = dict(os.environ, PATH=f"{fake}{os.pathsep}{os.environ['PATH']}", BASE=base, MAX="20", ARGS="", FAIL="true",
-               COMMENT="false", PR="1", GITHUB_STEP_SUMMARY=str(tmp_path / "summary.md"),
+               COMMENT="true" if comment else "false", PR="1", GITHUB_REPOSITORY="o/r", GITHUB_STEP_SUMMARY=str(tmp_path / "summary.md"),
                GITHUB_OUTPUT=str(tmp_path / "output.txt"))
     return subprocess.run([BASH, "-e", "-o", "pipefail", "-c", action_script()], cwd=repo, env=env,
                           capture_output=True, text=True)
@@ -116,3 +122,33 @@ def test_readme_links_work_on_pypi():
     relative = [t for t in re.findall(r'(?:src|srcset)="([^"]+)"|\]\(([^)]+)\)', text) for t in t if t
                 and not t.startswith(("http://", "https://", "#", "mailto:"))]
     assert relative == []
+
+
+@pytest.mark.skipif(not BASH or os.name == "nt", reason="needs bash (the check runs on Linux)")
+def test_nothing_to_check_posts_no_new_comment_but_updates_an_old_one(tmp_path):
+    # the real heading carries Bite's avatar before the emoji
+    heading = '<img src="bite-avatar.png" alt="Bite"> ➖ Bite: nothing here to check'
+    no_code = "No commit in this pull request changed code: only docs, settings or tests."
+    r = run_check(tmp_path / "a", heading, comment=True, extra=no_code)
+    calls = (tmp_path / "a" / "gh_calls.txt").read_text()
+    assert r.returncode == 0 and "nothing here to check, so no comment" in r.stdout
+    assert "-X PATCH" not in calls and "-F body" not in calls  # it only looked
+    old = run_check(tmp_path / "b", heading, comment=True, existing="42", extra=no_code)
+    assert old.returncode == 0 and "-X PATCH repos/o/r/issues/comments/42" in (tmp_path / "b" / "gh_calls.txt").read_text()
+    news = run_check(tmp_path / "c", "✅ Bite-proof. Nice work.", comment=True)
+    assert news.returncode == 0 and "issues/1/comments -F body" in (tmp_path / "c" / "gh_calls.txt").read_text()
+    # code Bite couldn't check (say TypeScript under Python tests) keeps its comment, so the reason stays visible
+    skipped = run_check(tmp_path / "d", heading, comment=True, extra="Bite skipped every commit here. Each one says why.")
+    assert skipped.returncode == 0 and "issues/1/comments -F body" in (tmp_path / "d" / "gh_calls.txt").read_text()
+    # Bite looked only at the newest commits: older ones may have changed code, so the comment still says so
+    part = run_check(tmp_path / "e", heading, comment=True,
+                     extra=no_code + "\\n\\nBite looked at the newest 40 of this pull request\\'s 55 commits.")  # escaped for the fake
+    assert part.returncode == 0 and "issues/1/comments -F body" in (tmp_path / "e" / "gh_calls.txt").read_text()
+
+
+@pytest.mark.skipif(not BASH or os.name == "nt", reason="needs bash (the check runs on Linux)")
+def test_a_failed_comment_lookup_warns_and_keeps_the_check_result(tmp_path):
+    r = run_check(tmp_path, "✅ Bite-proof. Nice work.", comment=True, lookup_fails=True)
+    calls = (tmp_path / "gh_calls.txt").read_text()
+    assert r.returncode == 0 and "couldn't read the pull request's comments" in r.stdout
+    assert "-X PATCH" not in calls and "-F body" not in calls
